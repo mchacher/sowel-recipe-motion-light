@@ -439,6 +439,10 @@ export function createRecipe(): RecipeDefinition {
       let lastKnownLightOn = lightsOnByRecipe;
       /** Grace period: ignore light-off echoes for 5s after the recipe itself sends a turnOff */
       let turnOffGraceUntil = 0;
+      /** Set by the max-on failsafe: a PIR stuck on keeps every zone event saying
+       *  "motion", so the 2 s grace alone only delayed the relight. Held until the
+       *  zone reports no motion, another sensor sees somebody, or a button press. */
+      let failsafeLatched = false;
       /** Defence flag: set by stop(), checked by all event handlers to prevent orphaned execution */
       let stopped = false;
       /** (deviceId, key) of the motion sensors feeding this zone — resolved once
@@ -568,6 +572,7 @@ export function createRecipe(): RecipeDefinition {
       }
 
       function turnOffFailsafe(): void {
+        failsafeLatched = true;
         lightsOnByRecipe = false;
         lastKnownLightOn = false;
         turnOffGraceUntil = Date.now() + TURN_OFF_GRACE_MS;
@@ -654,6 +659,7 @@ export function createRecipe(): RecipeDefinition {
 
       function onZoneChanged(motion: boolean, luminosity: number | null): void {
         if (stopped) return;
+        if (!motion) failsafeLatched = false;
 
         // Override mode: recipe is suspended, only track room vacancy
         if (overrideMode) {
@@ -697,6 +703,8 @@ export function createRecipe(): RecipeDefinition {
           // guard the failsafe turn-off is immediately undone by the next
           // motion-true event arriving on the OFF echo.
           if (Date.now() < turnOffGraceUntil) return;
+          // Failsafe cut the lights and the PIR still says motion: stay off.
+          if (failsafeLatched) return;
 
           // If recipe had turned lights on but they're now off -> manual turn-off
           if (lightsOnByRecipe) {
@@ -760,6 +768,8 @@ export function createRecipe(): RecipeDefinition {
         } else if (lightOn && motion) {
           cancelOffTimer();
           clearOffTimerState();
+          // Without this a stuck sensor leaves a hand-lit light on for ever.
+          startFailsafeTimer();
         } else if (!lightOn) {
           // Grace: this OFF event is the echo of an order we just sent. Don't
           // treat it as a manual/external action — that would (a) miss the
@@ -798,6 +808,7 @@ export function createRecipe(): RecipeDefinition {
 
       function onButtonAction(): void {
         if (stopped) return;
+        failsafeLatched = false;
         if (ctx.helpers.isAnyLightOn(lightIds, ctx)) {
           lightsOnByRecipe = false;
           lastKnownLightOn = false;
@@ -869,6 +880,19 @@ export function createRecipe(): RecipeDefinition {
           if (!deviceId || !key) return;
           if (!motionSources.has(motionSourceKey(deviceId, key))) return;
           if (!isMotionActive(event.value)) return;
+          // Two sensors, one stuck on: the zone never reports false, so the latch would
+          // hold for good. A real false->true edge of a sensor (its previous value was
+          // known and inactive; a stuck sensor re-reports true->true) is fresh presence.
+          if (
+            failsafeLatched &&
+            event.previous !== undefined &&
+            event.previous !== null &&
+            !isMotionActive(event.previous)
+          ) {
+            failsafeLatched = false;
+            const z = ctx.zoneAggregator.getByZoneId(zoneId);
+            onZoneChanged(z?.motion ?? false, z?.luminosity ?? null);
+          }
           // Fresh evidence of presence. resetFailsafeTimer is a no-op when no
           // failsafe is armed (lights off, or maxOnDuration disabled).
           resetFailsafeTimer();

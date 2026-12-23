@@ -164,6 +164,7 @@ function makeInstanceHarness() {
 
   return {
     ctx,
+    emit,
     isLightOn: () => lightPhysicallyOn,
     setMotion: (v: boolean) => {
       motion = v;
@@ -254,6 +255,107 @@ describe("empty lux threshold (issue #307 regression)", () => {
 
     h.emitZone({ motion: true, luminosity: 120 }); // brighter than 50 -> stay off
     expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+});
+
+describe("max-on failsafe with a PIR stuck on motion (latch)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function setup(withSources = false) {
+    const h = makeInstanceHarness();
+    if (withSources) {
+      const em = h.ctx.equipmentManager as unknown as Record<string, unknown>;
+      em.getByZone = () => [{ id: "pir-a" }, { id: "pir-b" }];
+      em.getDataBindingsWithValues = (id: string) => [
+        { alias: "motion", category: "motion", deviceId: id === "pir-a" ? "dev-a" : "dev-b", key: "occupancy" },
+      ];
+    }
+    const inst = createRecipe().createInstance(
+      { zone: ZONE, lights: [LIGHT], timeout: "2m", maxOnDuration: "5m", buttons: ["btn"] },
+      h.ctx,
+    );
+    h.setMotion(true);
+    h.emitZone({ motion: true, luminosity: null }); // lights on, failsafe armed
+    expect(h.isLightOn()).toBe(true);
+    vi.advanceTimersByTime(5 * 60_000 + 10); // failsafe fires, grace over after 2 s
+    vi.advanceTimersByTime(3000);
+    expect(h.isLightOn()).toBe(false);
+    return { h, inst };
+  }
+
+  it("does not relight on a later zone event while motion is still true", () => {
+    const { h, inst } = setup();
+    h.emitZone({ motion: true, luminosity: 5 }); // e.g. a luminosity report
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("relights once the zone has reported no motion, then motion", () => {
+    const { h, inst } = setup();
+    h.emitZone({ motion: false, luminosity: 5 });
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(true);
+    inst.stop();
+  });
+
+  it("a late ON echo inside the grace does not clear the latch (S9)", () => {
+    const h = makeInstanceHarness();
+    const inst = createRecipe().createInstance(
+      { zone: ZONE, lights: [LIGHT], timeout: "2m", maxOnDuration: "5m" },
+      h.ctx,
+    );
+    h.setMotion(true);
+    h.emitZone({ motion: true, luminosity: null });
+    vi.advanceTimersByTime(5 * 60_000 + 10); // failsafe fires, grace open
+    h.reportLight(true); // a second lamp's late ON echo
+    h.reportLight(false);
+    vi.advanceTimersByTime(3000);
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("a light switched on by hand while motion is true still gets the failsafe (S9)", () => {
+    const h = makeInstanceHarness();
+    const inst = createRecipe().createInstance(
+      { zone: ZONE, lights: [LIGHT], timeout: "2m", maxOnDuration: "5m" },
+      h.ctx,
+    );
+    h.setMotion(true);
+    h.reportLight(true);
+    vi.advanceTimersByTime(5 * 60_000 + 10);
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("a second sensor's real false->true edge clears the latch; the stuck one's re-reports do not (S10)", () => {
+    const { h, inst } = setup(true);
+    h.emit("device.data.updated", { deviceId: "dev-a", key: "occupancy", value: true, previous: true });
+    expect(h.isLightOn()).toBe(false);
+    h.emit("device.data.updated", { deviceId: "dev-b", key: "occupancy", value: true }); // no `previous`: cannot tell
+    expect(h.isLightOn()).toBe(false);
+    h.emit("device.data.updated", { deviceId: "dev-b", key: "occupancy", value: true, previous: false });
+    expect(h.isLightOn()).toBe(true);
+    inst.stop();
+  });
+
+  it("a light switched on then off by hand stays off while the sensor is stuck", () => {
+    const { h, inst } = setup();
+    vi.advanceTimersByTime(6_000);
+    h.reportLight(false); // the echo of the failsafe OFF
+    h.reportLight(true);
+    h.reportLight(false);
+    h.emitZone({ motion: true, luminosity: 5 });
+    expect(h.isLightOn()).toBe(false);
+    inst.stop();
+  });
+
+  it("a button press is not blocked by the latch, and clears it", () => {
+    const { h, inst } = setup();
+    h.emit("equipment.data.changed", { equipmentId: "btn", alias: "action", value: "single" });
+    expect(h.isLightOn()).toBe(true);
     inst.stop();
   });
 });
